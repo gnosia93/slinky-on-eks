@@ -1,4 +1,4 @@
-# Slurm on EKS 워크샵 — 멀티노드 GPU 분산 학습과 LoRA 파인튜닝
+# Slurm on EKS 워크샵 
 
 ![](https://github.com/gnosia93/slinky-on-eks/blob/main/images/slinky-arch.jpg)
 
