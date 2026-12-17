@@ -11,6 +11,7 @@ GPT-2 **Large(774M)** 를 **처음부터(from scratch)** WikiText-103으로 학�
 | `nccl_check.py` / `.sbatch` | 멀티노드 NCCL all-reduce 정확성 및 대역폭 점검 |
 | `train_native.py` / `.sbatch` | **native PyTorch** 학습 루프: `--strategy ddp \| fsdp \| deepspeed` |
 | `train_hf.py` / `.sbatch` | **HF Trainer**: `--strategy ddp \| fsdp \| deepspeed` |
+| `train_parallel.py` / `.sbatch` | **(추가) 모델 병렬** native PyTorch: `--strategy tp \| pp` (Tensor Parallel + FSDP 2D, Pipeline Parallel + DP). [1-6](#1-6-추가-모델-자체를-쪼개기--tensor-parallel--pipeline-parallel) 참고 |
 | `env_dist.sh` | 모든 분산 job의 공통 환경 (MASTER_ADDR, NCCL, HF 오프라인 모드) |
 | `configs/` | HF용 `ds_zero2.json`, `ds_zero3.json`, `fsdp.json` |
 
@@ -180,6 +181,105 @@ done
 4. **`--model-size xl`(1.56B)로 키우면 어떻게 되나요?** DDP는 상태만 25GB라서 시작도 못 합니다. FSDP와 ZeRO-3만 동작합니다.
 
 > 전체 실측 결과와 분석은 [RESULTS.md](../RESULTS.md#1-lab-1--gpt-2-large-774m-사전학습-wikitext-103)에 있습니다.
+
+---
+
+## 1-6. (추가) 모델 자체를 쪼개기 — Tensor Parallel / Pipeline Parallel
+
+1-3의 DDP, FSDP, DeepSpeed는 모두 **데이터 병렬**입니다. GPU마다 다른 데이터를 받고, 레이어 하나는 한 GPU가 **통째로** 계산합니다.
+FSDP와 ZeRO-3도 가중치를 나눠 **보관**할 뿐, 계산 직전에 all-gather로 다시 모아서 계산합니다.
+
+PyTorch에는 **계산 자체를 나누는** 모델 병렬 기능도 있습니다. `train_parallel.py`는 이 중 두 가지를 native PyTorch만으로 구현합니다.
+
+| | Tensor Parallel (TP) | Pipeline Parallel (PP) |
+|---|---|---|
+| PyTorch API | `torch.distributed.tensor.parallel` (`parallelize_module`, `ColwiseParallel`, `RowwiseParallel`) | `torch.distributed.pipelining` (`PipelineStage`, `Schedule1F1B`, `ScheduleGPipe`) |
+| 무엇을 나누나 | 레이어 **안의 행렬곱** (attention 헤드, MLP 중간 차원) | 레이어를 **층 단위**로 (블록 0~17 / 18~35) |
+| 통신 | 블록마다 all-reduce 4회 (forward 2 + backward 2), 크기 = activation 전체 | stage 경계에서만 activation P2P (micro-batch당 수 MB) |
+| 적합한 위치 | **노드 안** (NVLink 등 빠른 GPU 간 연결) | **노드 사이** (느린 네트워크) |
+| 약점 | 통신이 매우 잦음 | pipeline bubble (앞뒤 stage가 노는 시간), stage 간 부하 불균형 |
+| 이번 구성 | mesh `(dp=2, tp=4)`: 노드 안 4장 = TP, 노드 간 = FSDP2 | mesh `(pp=2, dp=4)`: 노드 = stage, 노드 안 4장 = 데이터 병렬 |
+
+### GPU 배치 (2노드 × 4 GPU)
+
+```
+ --strategy tp   (2D: TP x FSDP)                    --strategy pp   (2D: PP x DP)
+
+ 노드0  ┌ GPU0 ┬ GPU1 ┬ GPU2 ┬ GPU3 ┐ TP 그룹           노드0  ┌ GPU0 ┬ GPU1 ┬ GPU2 ┬ GPU3 ┐ stage 0
+        │ 헤드  │ 헤드  │ 헤드  │ 헤드  │ (블록을             │ 임베딩 + 블록 0~17 (4장 모두 같은 층) │ (4장 = DP)
+        │ 0~4  │ 5~9  │10~14 │15~19 │  4조각)             └──┬───┴──┬───┴──┬───┴──┬───┘
+        └──────┴──────┴──────┴──────┘                          │ P2P  │      │      │  activation ↓
+            ↕ FSDP2 (dp): 노드 간 샤딩                          │      │      │      │  gradient   ↑
+ 노드1  ┌ GPU4 ┬ GPU5 ┬ GPU6 ┬ GPU7 ┐ TP 그룹           노드1  ┌──┴───┬──┴───┬──┴───┬──┴───┐ stage 1
+        │ 헤드  │ 헤드  │ 헤드  │ 헤드  │                     │ 블록 18~35 + ln_f + lm_head + loss │ (4장 = DP)
+        │ 0~4  │ 5~9  │10~14 │15~19 │                     └──────┴──────┴──────┴──────┘
+        └──────┴──────┴──────┴──────┘
+```
+
+### 실행
+
+```bash
+cd /shared/workshop/04-distributed-training
+sbatch train_parallel.sbatch --strategy tp --max-steps 100
+sbatch train_parallel.sbatch --strategy pp --max-steps 100                       # 1F1B 스케줄 (기본)
+sbatch train_parallel.sbatch --strategy pp --pp-schedule gpipe --max-steps 100   # GPipe 와 메모리 비교
+```
+
+기본 배치는 1-3과 같은 global batch(128 시퀀스 = 131,072 토큰/step)가 되도록 맞춰 두었습니다.
+
+| 전략 | `--batch-size` | `--grad-accum` | dp 크기 | global 시퀀스 |
+|---|---:|---:|---:|---:|
+| `tp` | 4 (TP 그룹 하나가 함께 처리) | 16 | 2 | 4 × 16 × 2 = 128 |
+| `pp` | 32 (`--n-microbatches 16`으로 쪼갬, micro-batch당 2) | 1 | 4 | 32 × 1 × 4 = 128 |
+
+로그는 1-3과 같은 형식입니다(`step ... tok/s | MFU | mem`). 시작할 때 mesh와 stage 배치를 출력합니다.
+
+```
+[tp] device mesh (dp=2, tp=4):
+[[0, 1, 2, 3], [4, 5, 6, 7]]
+
+[pp] device mesh (pp=2, dp=4):
+[[0, 1, 2, 3], [4, 5, 6, 7]]
+[pp] rank 0: stage 0 = blocks 0~17 + embedding (...M params)
+[pp] rank 4: stage 1 = blocks 18~35 + lm_head (...M params)
+```
+
+### 코드에서 꼭 볼 부분 (`train_parallel.py`)
+
+| 부분 | 설명 |
+|---|---|
+| `TPAttention` | `model.py`의 attention은 Q/K/V를 한 번에 계산하는 `qkv`(출력 3C) Linear 하나를 씁니다. 그대로 열 분할하면 헤드 경계와 맞지 않게 잘리므로, q/k/v 3개로 나눈 뒤 각각 열 분할합니다. 가중치는 그대로 복사하므로 같은 모델입니다. |
+| `parallelize_module(block, mesh["tp"], {...})` | `ColwiseParallel`(q/k/v, mlp.fc)과 `RowwiseParallel`(attn.proj, mlp.proj)의 짝이 Megatron-LM 방식입니다. Colwise 출력은 각 GPU에 나뉜 채로 다음 Rowwise로 들어가고, Rowwise가 부분 합을 all-reduce합니다. 그래서 블록당 통신이 attention 1회, MLP 1회로 끝납니다. |
+| `fully_shard(block, mesh=mesh["dp"])` | TP로 자른 DTensor를 노드 간(dp) 방향으로 한 번 더 샤딩합니다(2D 병렬). 블록 가중치는 GPU당 1/8만 남습니다. |
+| `view(B, T, -1, head_dim)` | TP 후에는 각 GPU가 `n_head / tp`개의 헤드만 가지므로 헤드 수를 `-1`로 둡니다. |
+| `GPTStage` | 원래 GPT에서 내 stage의 층만 남긴 모듈입니다. 첫 stage는 임베딩, 마지막 stage는 `ln_f`, `lm_head`를 가집니다. |
+| weight tying 해제 | `wte`(stage 0)와 `lm_head`(마지막 stage)가 다른 GPU에 있어서 가중치를 공유할 수 없습니다. lm_head를 wte 복사본으로 시작합니다(+64M 파라미터). |
+| `Schedule1F1B` / `ScheduleGPipe` | GPipe는 모든 micro-batch의 forward를 먼저 하고 backward를 하므로 activation을 16개 모두 보관합니다. 1F1B는 forward와 backward를 번갈아 해서 최대 `pp`개만 보관합니다. `mem` 값을 비교해 보세요. |
+| dp gradient all-reduce | PP에서는 DDP 래퍼 대신, 같은 stage를 가진 노드 안 4장이 `dist.all_reduce`로 gradient를 직접 평균합니다. |
+| `clip_grad_norm()` | TP에서는 2D DTensor(블록)와 1D DTensor(임베딩)가 섞여 있어 `torch.nn.utils.clip_grad_norm_`을 그대로 쓸 수 없습니다. 각 rank의 조각 제곱합을 중복 없이 더하는 방식으로 직접 계산합니다. |
+
+### 정합성 확인 (CPU, 4 프로세스, 초소형 모델)
+
+같은 seed, 같은 데이터, 같은 global batch로 돌렸을 때 기존 FSDP와 loss가 사실상 같습니다. 쪼개는 방식만 다르고 계산은 같다는 뜻입니다.
+
+| 방식 | step 0 loss | step 2 loss | val loss @4 |
+|---|---:|---:|---:|
+| `train_native.py --strategy fsdp` (2 프로세스) | 10.8372 | 10.7490 | 10.6424 |
+| `train_parallel.py --strategy tp` (dp=2, tp=2) | 10.8372 | 10.7489 | 10.6424 |
+| `train_parallel.py --strategy pp` (pp=2, dp=2, 1F1B / GPipe) | 10.8372 | 10.7468 | 10.6439 |
+
+PP의 값이 아주 조금 다른 것은 weight tying을 풀었기 때문입니다.
+
+> ⚠ **GPU 클러스터에서는 아직 실행하지 않았습니다.** CPU(gloo)에서 정합성만 확인했습니다(위 표, `tests/smoke_test_cpu.sh`).
+> L4에는 NVLink가 없고 노드 안 GPU끼리도 PCIe로 통신하므로, **TP는 FSDP보다 느릴 가능성이 큽니다.** 직접 측정해서 확인해 보세요.
+> 메모리가 부족하면 `--batch-size 2 --grad-accum 32`(tp) 또는 `--activation-checkpointing`을 붙이세요.
+
+### 실습 과제 (추가)
+
+1. `tp`, `pp`, 그리고 1-3의 `fsdp`의 tok/s와 mem을 비교해 보세요. 이 하드웨어(PCIe, TCP)에서 어떤 방식이 가장 유리한가요?
+2. `--pp-schedule gpipe`와 `1f1b`의 `mem` 차이를 확인해 보세요.
+3. `--n-microbatches 4`와 `16`을 비교해 보세요. pipeline bubble 비율은 대략 `(pp-1) / (n_microbatches + pp-1)`입니다.
+4. (도전) `--tp-size 8`로 TP를 노드 사이까지 넓히면 어떻게 되나요? TP를 노드 안에만 두는 이유를 직접 확인할 수 있습니다.
 
 ---
 

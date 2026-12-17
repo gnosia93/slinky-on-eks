@@ -95,3 +95,5 @@ pip install -r 02-container-image/requirements.txt
 DS_BUILD_OPS=0 pip install --no-build-isolation deepspeed==0.20.3
 bash tests/smoke_test_cpu.sh          # 약 5~10분
 ```
+
+> 환경 구성, 검사 항목 전체(TP/PP 포함 24개), 스크립트를 하나씩 직접 실행하는 방법, 트러블슈팅은 [LOCAL-CPU-TEST.md](../LOCAL-CPU-TEST.md)에 정리했습니다.

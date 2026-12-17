@@ -28,6 +28,10 @@ sbatch train_native.sbatch --strategy deepspeed --zero-stage 3
 sbatch train_hf.sbatch     --strategy fsdp
 ```
 
+> **추가: 모델 자체를 쪼개는 방식.** 위 3가지는 모두 데이터 병렬 계열입니다. Lab 1에는 native PyTorch의 **Tensor Parallel**과 **Pipeline Parallel** 예제(`train_parallel.py --strategy tp | pp`)도 들어 있습니다. [Lab 1의 1-6](04-distributed-training/README.md#1-6-추가-모델-자체를-쪼개기--tensor-parallel--pipeline-parallel)을 참고하세요.
+>
+> GPU 없이 노트북에서 모든 코드를 돌려 보려면 [LOCAL-CPU-TEST.md](LOCAL-CPU-TEST.md)를 참고하세요.
+
 ---
 
 
@@ -69,7 +73,7 @@ sbatch train_hf.sbatch     --strategy fsdp
 | 1 | [`01-eks-cluster`](01-eks-cluster/README.md) | EKS + GPU 노드그룹, EFS, NVIDIA device plugin | 30분 |
 | 2 | [`02-container-image`](02-container-image/README.md) | PyTorch가 포함된 slurmd/login 이미지 빌드 (CodeBuild) | 20분 (1단계와 병렬) |
 | 3 | [`03-slurm`](03-slurm/README.md) | Slinky Slurm Operator와 Slurm 클러스터 설치 | 15분 |
-| 4 | [`04-distributed-training`](04-distributed-training/README.md) | **Lab 1**: GPT-2 분산 사전학습 (DDP / FSDP / DeepSpeed) | 60분 |
+| 4 | [`04-distributed-training`](04-distributed-training/README.md) | **Lab 1**: GPT-2 분산 사전학습 (DDP / FSDP / DeepSpeed, 추가로 TP / PP) | 60분 |
 | 5 | [`05-lora-finetuning`](05-lora-finetuning/README.md) | **Lab 2**: Qwen2.5 LoRA 파인튜닝 (DDP / FSDP / DeepSpeed) | 60분 |
 | — | [`RESULTS.md`](RESULTS.md) | 실제 클러스터에서 측정한 결과와 테스트 중 고친 문제 | — |
 | 6 | [`06-cleanup`](06-cleanup/README.md) | 리소스 삭제 | 15분 |
@@ -104,6 +108,7 @@ source env.sh                                   # 리전, 클러스터 이름 �
 │   ├── nccl_check.py/.sbatch       #   멀티노드 NCCL 통신 점검
 │   ├── train_native.py/.sbatch     #   native: DDP / FSDP2 / DeepSpeed
 │   ├── train_hf.py/.sbatch         #   HF Trainer: DDP / FSDP / DeepSpeed
+│   ├── train_parallel.py/.sbatch   #   (추가) native 모델 병렬: Tensor Parallel / Pipeline Parallel
 │   └── configs/                    #   ds_zero2.json, ds_zero3.json, fsdp.json
 ├── 05-lora-finetuning/             # Lab 2: LoRA
 │   ├── common.py                   #   프롬프트 템플릿, SFT collator
@@ -114,6 +119,7 @@ source env.sh                                   # 리전, 클러스터 이름 �
 │   └── configs/
 ├── 06-cleanup/
 ├── tests/smoke_test_cpu.sh         # GPU 없이 노트북에서 모든 조합 검증
+├── LOCAL-CPU-TEST.md               # 노트북(CPU)에서 코드를 돌려 보는 환경 구성과 실행 방법
 └── RESULTS.md                      # 실제 클러스터 테스트 결과
 ```
 

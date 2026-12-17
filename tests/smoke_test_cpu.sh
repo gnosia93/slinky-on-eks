@@ -64,6 +64,24 @@ if [[ "$WHAT" == "all" || "$WHAT" == "lab1" ]]; then
     grep -E "final eval" "$WORK/lab1-hf-$s_log.log" | tail -1
     pass "lab1 hf $s_tag"
   done
+
+  # 모델 병렬 (train_parallel.py): 4 프로세스로 2D mesh 를 만듦
+  #   tp: (dp=2, tp=2)  /  pp: (pp=2, dp=2)
+  # --save 는 train_parallel.py 에 없으므로 별도 인자 목록 사용
+  TORCHRUN4=(torchrun --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=29534)
+  PAR=(--data-dir "$WORK/data/wt" --n-layer 2 --n-head 2 --n-embd 64 --seq-len 128
+       --batch-size 4 --grad-accum 2 --max-steps 8 --warmup-steps 2 --log-interval 4
+       --eval-interval 4 --eval-iters 2 --num-workers 0)
+  for par in "tp --tp-size 2" "pp --pp-size 2 --n-microbatches 2 --pp-schedule 1f1b" \
+             "pp --pp-size 2 --n-microbatches 2 --pp-schedule gpipe"; do
+    tag=$(echo "$par" | awk '{print $1 ($NF ~ /1f1b|gpipe/ ? "-" $NF : "")}')
+    # shellcheck disable=SC2086  # $par 는 의도적으로 단어 분리
+    "${TORCHRUN4[@]}" train_parallel.py --strategy $par "${PAR[@]}" \
+      > "$WORK/lab1-parallel-$tag.log" 2>&1 \
+      || { tail -40 "$WORK/lab1-parallel-$tag.log"; fail "lab1 parallel $tag"; }
+    grep -E "step +7/|val_loss" "$WORK/lab1-parallel-$tag.log" | tail -2
+    pass "lab1 parallel $tag"
+  done
 fi
 
 # -----------------------------------------------------------------------------
