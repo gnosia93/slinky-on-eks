@@ -1,0 +1,28 @@
+# AWS CodeBuild buildspec - slurmd / login PyTorch 이미지를 빌드해서 ECR 에 push
+# 환경 변수(ECR_REGISTRY, SLURMD_IMAGE_REPO, LOGIN_IMAGE_REPO, IMAGE_TAG, SLURM_IMAGE_TAG)는
+# build-with-codebuild.sh 가 start-build 시 주입합니다.
+version: 0.2
+
+phases:
+  pre_build:
+    commands:
+      - echo "ECR login -> ${ECR_REGISTRY}"
+      - aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+      - docker version
+  build:
+    commands:
+      # slurmd(컴퓨트 노드) 이미지
+      - >-
+        docker build
+        --build-arg BASE_IMAGE=ghcr.io/slinkyproject/slurmd:${SLURM_IMAGE_TAG}
+        -t ${SLURMD_IMAGE_REPO}:${IMAGE_TAG} .
+      - docker push ${SLURMD_IMAGE_REPO}:${IMAGE_TAG}
+      # login 이미지 (같은 Dockerfile, 다른 베이스)
+      - >-
+        docker build
+        --build-arg BASE_IMAGE=ghcr.io/slinkyproject/login:${SLURM_IMAGE_TAG}
+        -t ${LOGIN_IMAGE_REPO}:${IMAGE_TAG} .
+      - docker push ${LOGIN_IMAGE_REPO}:${IMAGE_TAG}
+  post_build:
+    commands:
+      - docker images

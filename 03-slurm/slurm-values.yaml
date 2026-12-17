@@ -1,0 +1,127 @@
+# =============================================================================
+# Slinky Slurm Helm chart values (chart v1.3.0 / Slurm 26.05)
+#   전체 옵션: helm show values oci://ghcr.io/slinkyproject/charts/slurm --version 1.3.0
+#
+# 이미지 repository/tag 는 install.sh 가 --set 으로 ECR 주소를 주입합니다.
+# =============================================================================
+
+clusterName: slurm-eks          # 주의: 배포 후 변경 불가 (webhook 이 거부)
+
+# -----------------------------------------------------------------------------
+# Slurm 설정 파일
+#   gres.conf: GPU 를 Slurm GRES(Generic RESource)로 인식시키는 설정
+#     AutoDetect=nvidia -> slurmd 가 NVML 로 컨테이너에 보이는 GPU 를 자동 탐지
+#     (device plugin 이 할당한 4장만 컨테이너에 보이므로 정확히 4장이 잡힘)
+# -----------------------------------------------------------------------------
+configFiles:
+  gres.conf: |
+    AutoDetect=nvidia
+
+# -----------------------------------------------------------------------------
+# slurmctld (컨트롤러) - system 노드그룹에서 실행
+# -----------------------------------------------------------------------------
+controller:
+  extraConfMap:
+    # GPU 를 GRES 로 사용하려면 반드시 필요
+    GresTypes: "gpu"
+    # job 이 끝난 후 기록을 오래 보관 (sacct 없이도 scontrol show job 으로 확인 가능)
+    MinJobAge: 600
+  persistence:
+    enabled: true
+    storageClassName: gp3       # setup-storage.sh 에서 만든 gp3
+    resources:
+      requests:
+        storage: 8Gi
+  podSpec:
+    nodeSelector:
+      workload: system
+
+restapi:
+  podSpec:
+    nodeSelector:
+      workload: system
+
+# -----------------------------------------------------------------------------
+# 로그인 노드 (LoginSet) - 사용자가 접속해 sbatch/srun/squeue 를 실행하는 곳
+#   kubectl exec 로 접속합니다 (03-slurm/login.sh).
+#   SSH 를 쓰려면 rootSshAuthorizedKeys 를 넣고 service.spec.type 을 LoadBalancer 로 변경.
+# -----------------------------------------------------------------------------
+loginsets:
+  slinky:
+    enabled: true
+    replicas: 1
+    login:
+      # image: install.sh 에서 --set 으로 지정
+      env:
+        - name: HF_HOME
+          value: /shared/hf_cache
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+      resources:
+        requests:
+          cpu: "2"
+          memory: 8Gi
+    podSpec:
+      nodeSelector:
+        workload: system
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: shared-efs
+    service:
+      spec:
+        type: ClusterIP          # 인터넷에 SSH 포트를 노출하지 않음
+
+# -----------------------------------------------------------------------------
+# 컴퓨트 노드 (NodeSet) - GPU 노드 1대당 slurmd Pod 1개
+#   NodeSet 이름(gpu)이 Slurm 노드 이름 접두어(gpu-0, gpu-1)와 파티션 이름이 됩니다.
+# -----------------------------------------------------------------------------
+nodesets:
+  gpu:
+    enabled: true
+    replicas: 2                  # GPU 노드 수 (install.sh 가 GPU_NODE_COUNT 로 덮어씀)
+    slurmd:
+      # image: install.sh 에서 --set 으로 지정
+      resources:
+        # g6.12xlarge allocatable ≈ 47.8 vCPU / ~179 GiB.
+        # DaemonSet(aws-node, efs-csi 등) 몫을 남기고 거의 노드 전체를 slurmd 에 할당
+        # (g6e.12xlarge 를 쓸 경우 memory 를 320Gi 로 늘리세요: allocatable ~370 GiB)
+        requests:
+          cpu: "44"
+          memory: 160Gi
+        limits:
+          memory: 160Gi
+          nvidia.com/gpu: 4      # device plugin 을 통해 GPU 4장 할당
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+        # NCCL 은 같은 노드 GPU 간 통신에 /dev/shm(공유 메모리)을 사용합니다.
+        # 컨테이너 기본 /dev/shm 은 64MB 라서 NCCL 오류가 나므로 메모리 기반 볼륨으로 교체
+        - name: dshm
+          mountPath: /dev/shm
+    # slurmd --conf 로 전달되는 노드 설정: 이 노드는 GPU 4장을 GRES 로 가짐
+    extraConfMap:
+      Gres: ["gpu:4"]
+    # NodeSet 이름(gpu)으로 파티션 생성
+    partition:
+      enabled: true
+      configMap:
+        Default: "YES"
+        MaxTime: UNLIMITED
+        State: UP
+    podSpec:
+      nodeSelector:
+        workload: slurm-gpu
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: shared-efs
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Gi

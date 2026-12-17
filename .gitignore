@@ -1,0 +1,11 @@
+# create-cluster.sh 가 env.sh 로부터 생성하는 파일
+01-eks-cluster/cluster.yaml
+# Python
+__pycache__/
+*.pyc
+.venv/
+# Slurm job 로그
+*.out
+*.err
+# macOS
+.DS_Store

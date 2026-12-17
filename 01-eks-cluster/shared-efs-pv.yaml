@@ -1,0 +1,31 @@
+# EFS 정적 프로비저닝: PV(클러스터 전역) + PVC(slurm 네임스페이스)
+# __FS_ID__, __NAMESPACE__ 는 setup-storage.sh 가 치환합니다.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: shared-efs
+spec:
+  capacity:
+    storage: 1Ti               # EFS 는 용량 제한이 없음. 형식상 필요한 값
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany            # 여러 노드(Pod)에서 동시에 읽기/쓰기
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""         # 정적 바인딩 (동적 프로비저너 사용 안 함)
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: __FS_ID__
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-efs
+  namespace: __NAMESPACE__
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: shared-efs       # 위 PV 에 1:1 로 바인딩
+  resources:
+    requests:
+      storage: 1Ti

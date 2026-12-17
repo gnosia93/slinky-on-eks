@@ -1,0 +1,12 @@
+# 워크샵에서 실제로 검증한 버전으로 고정 (2026-12 기준)
+# torch 는 PyPI 기본 휠(CUDA 런타임 포함)을 사용합니다. nvcc(CUDA Toolkit)는 포함되지 않습니다.
+torch==2.15.0
+transformers==5.27.1
+datasets==5.2.0
+accelerate==1.16.0
+peft==0.22.0
+safetensors
+huggingface_hub
+numpy
+# deepspeed 는 Dockerfile 에서 torch 설치 후 별도로 설치합니다 (빌드 시 torch import 필요).
+# deepspeed==0.20.3

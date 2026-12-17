@@ -1,0 +1,20 @@
+# NVIDIA device plugin Helm values
+#
+# 차트 기본값은 NFD(Node Feature Discovery) 라벨이 있는 노드에만 DaemonSet 을 배포하도록
+# nodeAffinity 가 걸려 있습니다. 이 워크샵은 NFD 를 설치하지 않으므로 affinity 를 제거(null)하고
+# 대신 GPU 노드그룹 라벨(workload=slurm-gpu)로 선택합니다.
+affinity: null
+nodeSelector:
+  workload: slurm-gpu
+
+# GPU 노드의 taint(nvidia.com/gpu=true:NoSchedule) 를 허용
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+  - key: CriticalAddonsOnly
+    operator: Exists
+
+# GPU Feature Discovery 는 사용하지 않음
+gfd:
+  enabled: false
