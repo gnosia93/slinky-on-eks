@@ -504,7 +504,13 @@ def main():
             t0 = time.time()
             tok_per_sec = tokens_per_step / dt
             mfu = tok_per_sec * flops_per_token / (world_size * peak_flops)
-            mem = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
+            # 메모리는 "모든 GPU 중 최댓값" 을 출력합니다.
+            #   pp 는 stage 마다 들고 있는 층/activation 이 달라 GPU 별 사용량이 다르기 때문
+            #   (예: 마지막 stage 는 lm_head 출력(logits) 이 커서 더 많이 씀). OOM 기준은 가장 많이 쓰는 GPU 입니다.
+            mem_t = torch.tensor(torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0,
+                                 device=device)
+            dist.all_reduce(mem_t, op=dist.ReduceOp.MAX)
+            mem = mem_t.item()
             log0(
                 f"step {step:5d}/{args.max_steps} | loss {(stats[0] / stats[1]).item():.4f} | lr {lr:.2e} "
                 f"| gnorm {grad_norm.item():.2f} | {dt * 1000:.0f} ms/step | {tok_per_sec:,.0f} tok/s "

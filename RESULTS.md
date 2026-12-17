@@ -63,6 +63,32 @@
 
 ---
 
+## 1-B. Lab 1 추가 — 모델 병렬 (Tensor Parallel / Pipeline Parallel)
+
+`train_parallel.py`, 위 1번과 같은 모델·데이터·global batch(131,072 토큰/step)·`--warmup-steps 20`, 100 step. 클러스터를 다시 만들어 측정했습니다(NCCL busbw 4.26 GB/s로 1번과 같은 환경).
+
+| 방식 | GPU 배치 | ms/step | tokens/s | DDP 대비 | GPU 메모리 (max) | val loss @100 |
+|---|---|---:|---:|---:|---:|---:|
+| (1번) native DDP | DP 8 | 4,130 | 31,700 | 1.00× | 20.4 GiB | 6.459 |
+| (1번) native FSDP2 | FSDP 8 | 5,490 | 23,900 | 0.75× | 8.3 GiB | 6.395 |
+| **TP × FSDP2** | 노드 안 TP 4, 노드 간 FSDP 2 | 16,460 | 7,960 | 0.25× | **7.6 GiB** | 6.453 |
+| **PP 1F1B × DP** | 노드 간 2 stage, 노드 안 DP 4 | 3,550 | **36,900** | **1.16×** | 14.9 GiB | 6.335 |
+| PP GPipe × DP | 〃 | — | **OOM** (stage 1) | — | > 22 GiB | — |
+| PP GPipe × DP + activation checkpointing | 〃 | 4,390 | 29,800 | 0.94× | 20.4 GiB | 6.361 |
+
+- step 0 loss는 모두 **11.0358**로 1번의 DDP/FSDP와 같습니다(같은 seed로 같은 초기 모델을 쪼갰다는 정합성 확인).
+- `mem`은 모든 GPU 중 최댓값입니다. PP는 stage마다 다르며, 마지막 stage가 lm_head 출력(logits) 때문에 더 많이 씁니다.
+
+### 관찰
+
+1. **이 하드웨어에서는 PP 1F1B가 가장 빠릅니다(DDP보다 16% 빠름).** 노드 사이(TCP 34 Gbps)에는 stage 경계의 activation(micro-batch당 수 MB)만 오가고, gradient 평균은 노드 안 PCIe에서만 합니다. DDP와 FSDP는 774M 전체의 gradient(와 FSDP는 파라미터까지)를 노드 사이로 주고받습니다. **노드 간 네트워크가 느릴수록 PP가 유리합니다.**
+2. **TP는 DDP의 1/4 속도입니다.** 블록마다 activation 전체를 all-reduce(forward 2회, backward 2회)하는데, L4에는 NVLink가 없어 노드 안에서도 PCIe로 통신합니다. 메모리는 가장 적게 쓰므로 "느리지만 가장 큰 모델이 들어가는" 방식입니다. NVLink(p4d, p5 등)가 있으면 상황이 완전히 달라집니다.
+3. **GPipe는 OOM, 1F1B는 정상 동작.** GPipe는 16개 micro-batch의 forward를 모두 끝낸 뒤 backward를 하므로 activation 16개분을 보관합니다. 1F1B는 forward와 backward를 번갈아 해서 최대 2개분(stage 수)만 보관합니다. 스케줄만 바꿔서 메모리가 22GB 초과에서 14.9GB로 줄었습니다.
+4. **PP의 남은 비효율**: pipeline bubble(이론상 (2-1)/(16+2-1) ≈ 6%)과 stage 간 불균형(마지막 stage의 lm_head)입니다. 블록을 앞 stage에 더 주거나 micro-batch를 늘리면 더 빨라질 수 있습니다.
+5. 같은 PP 1F1B를 두 번 실행했을 때 val loss가 6.344와 6.335였습니다. 100 step에서 ±0.01 정도는 실행마다 달라지는 범위입니다.
+
+---
+
 ## 2. Lab 2 — Qwen2.5-7B LoRA, Alpaca-cleaned
 
 조건: LoRA r=16, α=32, 7개 projection 전체(q,k,v,o,gate,up,down) → 학습 파라미터 **40.4M / 7,656M (0.53%)**.
@@ -109,3 +135,5 @@ HF는 GPU 메모리를 출력하지 않아 측정하지 않았습니다.
 | 8 | Qwen2.5 job 전부 실패: `kernels-community/rotary ... offline mode` | transformers 5.x가 `kernels` 패키지가 있으면 RoPE를 Hub 커널로 바꾸려 하는데, 학습 job은 오프라인 모드 | `USE_HUB_KERNELS=0` (env_dist.sh, generate.sbatch, Dockerfile) |
 | 9 | 7B native FSDP OOM | fp32 7B(30GB)를 `model.to(device)`로 GPU에 통째로 올린 뒤 샤딩 | GPU로 옮기지 않고 레이어별로 fp32 변환 후 `fully_shard()` (레이어 단위로 GPU 이동과 샤딩) |
 | 10 | 7B native ZeRO-3: 학습은 끝났지만 어댑터 저장 중 `AssertionError: Cannot partition a param in flight` | 직전 eval의 prefetch로 `INFLIGHT` 상태인 파라미터가 남은 상태에서 파라미터마다 `GatheredParameters`를 호출 | `engine.empty_partition_cache()` 호출 후 LoRA 파라미터 전체를 한 번에 gather. ZeRO-2와 ZeRO-3 저장 경로가 겹치던 문제도 `deepspeed-zero{2,3}/`로 분리 |
+| 11 | PP 로그의 GPU 메모리가 stage 0 값만 표시됨 (11.7GiB, 실제 최대는 14.9GiB) | `log0`가 rank 0의 메모리만 출력. PP는 stage마다 사용량이 다름 | 로깅 시 `all_reduce(MAX)`로 모든 GPU의 최댓값을 출력하도록 수정 |
+| 12 | PP GPipe OOM | GPipe는 micro-batch 16개의 activation을 모두 보관 | 기본 스케줄을 1F1B로 두고, 문서에 OOM과 `--activation-checkpointing` 해결법을 기록 |

@@ -240,9 +240,15 @@ sbatch train_parallel.sbatch --strategy pp --pp-schedule gpipe --max-steps 100  
 
 [pp] device mesh (pp=2, dp=4):
 [[0, 1, 2, 3], [4, 5, 6, 7]]
-[pp] rank 0: stage 0 = blocks 0~17 + embedding (...M params)
-[pp] rank 4: stage 1 = blocks 18~35 + lm_head (...M params)
+[pp] rank 0: stage 0 = blocks 0~17 + embedding (420M params)
+[pp] rank 4: stage 1 = blocks 18~35 + lm_head (418M params)
+
+# 실제 로그 (pp, 1F1B, g6.12xlarge x 2)
+step    50/100 | loss 6.9016 | lr 4.33e-04 | gnorm 0.78 | 3561 ms/step | 36,806 tok/s | MFU 19.8% | mem 14.9GiB
+[eval] step 99 | val_loss 6.3348 | val_ppl 563.88
 ```
+
+> `mem`은 **모든 GPU 중 최댓값**입니다. PP는 stage마다 메모리 사용량이 다릅니다(마지막 stage가 lm_head 출력 때문에 더 많이 씁니다).
 
 ### 코드에서 꼭 볼 부분 (`train_parallel.py`)
 
@@ -270,9 +276,23 @@ sbatch train_parallel.sbatch --strategy pp --pp-schedule gpipe --max-steps 100  
 
 PP의 값이 아주 조금 다른 것은 weight tying을 풀었기 때문입니다.
 
-> ⚠ **GPU 클러스터에서는 아직 실행하지 않았습니다.** CPU(gloo)에서 정합성만 확인했습니다(위 표, `tests/smoke_test_cpu.sh`).
-> L4에는 NVLink가 없고 노드 안 GPU끼리도 PCIe로 통신하므로, **TP는 FSDP보다 느릴 가능성이 큽니다.** 직접 측정해서 확인해 보세요.
-> 메모리가 부족하면 `--batch-size 2 --grad-accum 32`(tp) 또는 `--activation-checkpointing`을 붙이세요.
+### 실측 결과 (g6.12xlarge × 2, L4 × 8, 100 step)
+
+1-3과 같은 조건(global batch 131,072 토큰, `--warmup-steps 20`)입니다. 전체 비교표는 [RESULTS.md](../RESULTS.md#1-b-lab-1-추가--모델-병렬-tensor-parallel--pipeline-parallel)에 있습니다.
+
+| 방식 | ms/step | tokens/s | DDP 대비 | GPU 메모리 (max) | val loss @100 |
+|---|---:|---:|---:|---:|---:|
+| (비교) native DDP | 4,130 | 31,700 | 1.00× | 20.4 GiB | 6.459 |
+| (비교) native FSDP2 | 5,490 | 23,900 | 0.75× | 8.3 GiB | 6.395 |
+| **TP** (노드 안 4) × FSDP2 (노드 간 2) | 16,460 | 7,960 | **0.25×** | **7.6 GiB** | 6.453 |
+| **PP 1F1B** (노드 간 2 stage) × DP (노드 안 4) | 3,550 | **36,900** | **1.16×** | 14.9 GiB | 6.335 |
+| PP GPipe | — | **OOM** | — | > 22 GiB | — |
+| PP GPipe + `--activation-checkpointing` | 4,390 | 29,800 | 0.94× | 20.4 GiB | 6.361 |
+
+- **PP 1F1B가 가장 빨랐습니다.** 노드 사이에는 micro-batch 경계의 activation(수 MB)만 주고받고, gradient 평균(all-reduce)은 **노드 안**에서만 하기 때문입니다. DDP는 774M 전체의 gradient를 노드 사이 TCP로 all-reduce해야 합니다.
+- **TP는 DDP의 1/4 속도입니다.** 블록마다 activation 전체를 4번 all-reduce하는데, L4에는 NVLink가 없어 노드 안에서도 PCIe로 통신합니다. 대신 메모리는 가장 적게 씁니다. **TP는 NVLink가 있는 GPU(p4d/p5 등)에서 쓰는 방식**입니다.
+- **GPipe는 OOM이 납니다.** micro-batch 16개의 activation을 한꺼번에 보관하기 때문입니다. 1F1B는 최대 `pp`(=2)개만 보관하므로 같은 조건에서 동작합니다. GPipe도 activation checkpointing을 켜면 동작하지만 재계산 때문에 20% 느립니다.
+- val loss 차이(±0.02)는 100 step 기준으로 같은 수준입니다. 같은 PP 1F1B를 두 번 돌려도 6.344와 6.335로 0.01 정도 차이가 납니다.
 
 ### 실습 과제 (추가)
 
@@ -289,6 +309,7 @@ PP의 값이 아주 조금 다른 것은 weight tying을 풀었기 때문입니�
 |---|---|
 | `torch.distributed.DistNetworkError: ... timed out` (rendezvous) | 노드 간 29500 포트 통신 문제입니다. `sbatch nccl_check.sbatch`로 먼저 확인하고, `MASTER_ADDR` 출력값이 Pod IP인지 확인하세요. |
 | `NCCL error ... unhandled system error` / `Bus error` | `/dev/shm`이 작습니다. `slurm-values.yaml`의 `dshm` 볼륨을 확인하세요. |
+| `train_parallel.py --strategy pp --pp-schedule gpipe`에서 `CUDA out of memory` | GPipe는 micro-batch 전부의 activation을 보관합니다(실측: 22GB 초과). 기본값인 `1f1b`를 쓰거나 `--activation-checkpointing`을 붙이세요. |
 | `CUDA out of memory` | `--batch-size`를 줄이고 `--grad-accum`을 늘리세요. HF DDP라면 `--activation-checkpointing`을 붙이세요. 메모리를 많이 줄여야 하면 `--strategy fsdp`나 ZeRO-3로 바꾸세요. |
 | 로그에 `NCCL INFO ... Failed to open libnccl-net.so` / `NET/Plugin: No plugin found` | 정상입니다. EFA 등 외부 네트워크 플러그인이 없다는 안내일 뿐이며, NCCL이 내장 Socket(TCP) 전송으로 동작합니다. |
 | job 종료 시 `CUDA error: driver shutting down` | 프로세스 그룹을 정리하지 않고 종료할 때 나는 메시지입니다. 스크립트 끝에서 `destroy_process_group()`을 호출하도록 고쳐 두었습니다. 학습 결과에는 영향이 없습니다. |
