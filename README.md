@@ -29,45 +29,7 @@ sbatch train_hf.sbatch     --strategy fsdp
 
 ## 아키텍처
 
-```mermaid
-flowchart TB
-    user(["👩‍💻 사용자<br/>(kubectl exec)"])
-
-    subgraph AWS["AWS 리전 (ap-northeast-2)"]
-        ecr[("Amazon ECR<br/>slurmd-pytorch / login-pytorch")]
-        cb["AWS CodeBuild<br/>(이미지 빌드)"]
-        hf[("Hugging Face Hub")]
-
-        subgraph VPC["VPC (eksctl 생성)"]
-            subgraph EKS["Amazon EKS"]
-                subgraph SYS["system 노드그룹 · m6i.2xlarge × 2"]
-                    op["slurm-operator<br/>(+ webhook, cert-manager)"]
-                    ctld["slurmctld<br/>(Controller CR)"]
-                    rest["slurmrestd"]
-                    login["login Pod<br/>(LoginSet CR)<br/>sbatch / squeue"]
-                end
-
-                subgraph GPU["gpu 노드그룹 · g6.12xlarge × 2 · 단일 AZ"]
-                    direction LR
-                    n0["slurmd Pod gpu-0<br/>NVIDIA L4 24GB × 4"]
-                    n1["slurmd Pod gpu-1<br/>NVIDIA L4 24GB × 4"]
-                end
-            end
-            efs[("Amazon EFS  /shared<br/>코드 · 데이터 · HF 캐시 · 체크포인트")]
-            ebs[("EBS gp3<br/>slurmctld 상태")]
-        end
-    end
-
-    user --> login
-    login -- "작업 제출" --> ctld
-    ctld -- "작업 할당" --> n0 & n1
-    op -. "CR 감시 / Pod 생성" .-> ctld & login & n0
-    n0 <-. "NCCL (TCP, 40 Gbps)" .-> n1
-    login & n0 & n1 --- efs
-    ctld --- ebs
-    cb --> ecr --> n0 & login
-    hf -. "준비 단계에서 한 번 다운로드" .-> efs
-```
+![](https://github.com/gnosia93/slinky-on-eks/blob/main/images/slinky-arch.jpg)
 
 ### Slurm job 이 실행되는 흐름
 
