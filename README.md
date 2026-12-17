@@ -1,5 +1,8 @@
 # Slurm on EKS 워크샵 — 멀티노드 GPU 분산 학습과 LoRA 파인튜닝
 
+![](https://github.com/gnosia93/slinky-on-eks/blob/main/images/slinky-arch.jpg)
+
+
 Amazon EKS 위에 **Slinky(SchedMD Slurm Operator)** 로 Slurm 클러스터를 올리고,
 **g6.12xlarge 2대 (NVIDIA L4 24GB × 8장)** 에서 다음 두 가지 실습을 진행합니다.
 (노드 수와 인스턴스 타입은 `env.sh`에서 바꿀 수 있습니다. 예: 4대, g6e.12xlarge(L40S 48GB))
@@ -27,9 +30,7 @@ sbatch train_hf.sbatch     --strategy fsdp
 
 ---
 
-## 아키텍처
 
-![](https://github.com/gnosia93/slinky-on-eks/blob/main/images/slinky-arch.jpg)
 
 ### Slurm job 이 실행되는 흐름
 
